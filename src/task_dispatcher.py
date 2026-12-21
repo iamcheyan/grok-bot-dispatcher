@@ -596,7 +596,7 @@ def task_view(row, detail=False):
 
 
 def list_tasks(db, status=None, limit=50):
-    limit = max(1, min(int(limit), 200))
+    limit = max(1, min(int(limit), 500))
     if status:
         rows = db.execute("SELECT * FROM jobs WHERE status=? ORDER BY COALESCE(created_at,updated_at) DESC,id DESC LIMIT ?", (status, limit)).fetchall()
     else:
@@ -923,8 +923,13 @@ def next_pending_task(db):
     return {"id": r["id"], "task_type": r["task_type"], "title": r["title"]} if r else None
 
 
+def running_task(db):
+    r = db.execute("SELECT id,task_type,title FROM jobs WHERE status='running' ORDER BY started_at LIMIT 1").fetchone()
+    return dict(r) if r else None
+
+
 def has_running_task(db) -> bool:
-    return db.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone() is not None
+    return running_task(db) is not None
 
 
 def build_remote_worker_cmd(broker_url, source_sha, remote_dir, remote_worktree, *, worker_id="grok-bot", pi_timeout=None, detached=True):
@@ -1027,16 +1032,22 @@ class SshDispatcher:
         return False
 
     def dispatch_once(self) -> bool:
-        if self._last_launch_mono and (time.monotonic() - self._last_launch_mono) < self.launch_cooldown:
-            return False
         db = db_open(self.dbpath)
         try:
             expire(db, self.callback_grace)
-            if has_running_task(db):
-                return False
-            task = next_pending_task(db)
+            active = running_task(db)
+            task = None if active else next_pending_task(db)
         finally:
             db.close()
+        if active:
+            if self.wake_enabled and wake.is_configured():
+                probe = wake.probe_peer(self.peer)
+                if probe.get("awake") is False:
+                    msg = wake.clean_message(f"keepalive | {active['id']} | {active['title']}")
+                    wake.trigger(reason="keepalive", message=msg, peer=self.peer)
+            return False
+        if self._last_launch_mono and (time.monotonic() - self._last_launch_mono) < self.launch_cooldown:
+            return False
         if not task:
             return False
         if not self._ensure_online(task):
@@ -1179,7 +1190,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 db = self._db()
                 try:
                     if path == "/v1/plans":
-                        res = submit_plan(db, self._body(262144))
+                        res = submit_plan(db, self._body(4 * 1024 * 1024))
                         if res["submitted"] and self.dispatcher is not None:
                             self.dispatcher.notify()
                             res["wake"] = "scheduled"

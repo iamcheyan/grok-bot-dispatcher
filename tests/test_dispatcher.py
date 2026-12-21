@@ -398,15 +398,21 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(r2["submitted"], [])
         self.assertEqual([s["id"] for s in r2["skipped"]], ["p0", "p1"])
 
-    def test_ssh_dispatcher_skips_when_job_already_running(self):
+    def test_ssh_dispatcher_skips_when_job_already_running_and_rewakes_if_asleep(self):
         self.db.execute("UPDATE jobs SET status='done' WHERE origin='manifest'")
-        td.submit(self.db, {"id": "r0", "type": "prompt", "prompt": "hi"})
+        td.submit(self.db, {"id": "r0", "type": "prompt", "title": "long-job", "prompt": "hi"})
         td.submit(self.db, {"id": "r1", "type": "prompt", "prompt": "hi2"})
         td.claim(self.db, "w1")  # r0 is now running
         disp = td.SshDispatcher(self.base / "state/state.sqlite3", "100.64.0.42", "box@grok-bot", "echo ok")
-        with mock.patch.object(td.subprocess, "run") as srun:
+        with mock.patch.object(td.wake, "is_configured", return_value=True), \
+             mock.patch.object(td.wake, "probe_peer", return_value={"awake": False}), \
+             mock.patch.object(td.wake, "trigger", return_value=(200, {"ok": True, "woke": True})) as trig, \
+             mock.patch.object(td.subprocess, "run") as srun:
             self.assertFalse(disp.dispatch_once())
             srun.assert_not_called()
+            trig.assert_called_once()
+            self.assertEqual(trig.call_args.kwargs["reason"], "keepalive")
+            self.assertIn("r0", trig.call_args.kwargs["message"])
 
     def test_progress_file_auto_updates_across_subtasks(self):
         self.db.execute("UPDATE jobs SET status='done' WHERE origin='manifest'")
