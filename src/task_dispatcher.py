@@ -966,6 +966,62 @@ def build_remote_worker_cmd(broker_url, source_sha, remote_dir, remote_worktree,
     return f"cd {remote_dir} && {cmd}"
 
 
+class WebhookDispatcher:
+    """pve-side scheduler (Plan A): trigger the wake webhook directly so the remote agent runs worker --once inside its active tool call."""
+
+    def __init__(self, dbpath, *, callback_grace=CALLBACK_GRACE_SECONDS, launch_cooldown=20.0):
+        self.dbpath = dbpath
+        self.callback_grace = callback_grace
+        self.launch_cooldown = launch_cooldown
+        self._last_launch_mono = 0.0
+        self._event = threading.Event()
+        self._stop = threading.Event()
+        self._thread = None
+
+    def notify(self):
+        self._event.set()
+
+    def start(self):
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._loop, name="webhook-dispatcher", daemon=True)
+        self._thread.start()
+        self.notify()
+
+    def stop(self):
+        self._stop.set()
+        self._event.set()
+
+    def dispatch_once(self) -> bool:
+        if self._last_launch_mono and (time.monotonic() - self._last_launch_mono) < self.launch_cooldown:
+            return False
+        if not wake.is_configured():
+            return False
+        db = db_open(self.dbpath)
+        try:
+            expire(db, self.callback_grace)
+            if has_running_task(db):
+                return False
+            task = next_pending_task(db)
+        finally:
+            db.close()
+        if not task:
+            return False
+        msg = wake.format_task_message(task["id"], task["task_type"], task["title"])
+        code, res = wake.trigger(reason="task", message=msg, force=True)
+        if code == 200 and res.get("woke"):
+            self._last_launch_mono = time.monotonic()
+            return True
+        return False
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self._event.wait(timeout=20.0)
+            self._event.clear()
+            if not self._stop.is_set():
+                self.dispatch_once()
+
+
 class SshDispatcher:
     """pve-side scheduler: wake sleeping peer on demand, wait online, and launch detached remote worker --once over Tailscale SSH."""
 
@@ -1258,7 +1314,10 @@ def serve(a):
     finally:
         db.close()
     H.dispatcher = None
-    if a.dispatch_ssh:
+    if a.dispatch_mode == "webhook":
+        H.dispatcher = WebhookDispatcher(a.db, callback_grace=a.callback_grace)
+        H.dispatcher.start()
+    elif a.dispatch_ssh:
         remote_cmd = a.dispatch_remote_cmd or build_remote_worker_cmd(
             f"http://{a.listen}:{a.port}",
             SOURCE_SHA,
@@ -1307,6 +1366,7 @@ def main():
     serve_parser.add_argument("--peer", default=os.environ.get("TASK_DISPATCHER_WORKER_PEER"), required=not bool(os.environ.get("TASK_DISPATCHER_WORKER_PEER")))
     serve_parser.add_argument("--submit-token-file", default=os.environ.get("TASK_DISPATCHER_SUBMIT_TOKEN_FILE"))
     serve_parser.add_argument("--submit-peer", action="append", help="allowed submit client IP (repeatable; default: the listen address)")
+    serve_parser.add_argument("--dispatch-mode", choices=("ssh", "webhook"), default=os.environ.get("TASK_DISPATCHER_DISPATCH_MODE", "ssh"))
     serve_parser.add_argument("--dispatch-ssh", default=os.environ.get("TASK_DISPATCHER_DISPATCH_SSH"), help="Tailscale SSH target (e.g. box@grok-bot) for pve-driven on-demand worker dispatch")
     serve_parser.add_argument("--dispatch-remote-cmd", default=os.environ.get("TASK_DISPATCHER_DISPATCH_REMOTE_CMD"), help="optional override for remote worker --once command")
     serve_parser.add_argument("--remote-dir", default=os.environ.get("TASK_DISPATCHER_REMOTE_DIR", "~/dispatcher-exp"))

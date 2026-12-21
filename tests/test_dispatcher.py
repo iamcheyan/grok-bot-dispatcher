@@ -451,6 +451,19 @@ class DispatcherTests(unittest.TestCase):
             td.finish(self.db, {"id": j2b["id"], "attempt_id": j2b["attempt_id"], "exit_code": 0, "pi_exit_code": 0, "verdict": "passed", "summary": "done"})
             self.assertEqual((item()["status"], item()["progress"]), ("done", 100))
 
+    def test_webhook_dispatcher_triggers_force_wake_and_skips_when_running(self):
+        self.db.execute("UPDATE jobs SET status='done' WHERE origin='manifest'")
+        tid = td.submit(self.db, {"id": "w0", "type": "prompt", "title": "fast-task", "prompt": "hi"})
+        disp = td.WebhookDispatcher(self.base / "state/state.sqlite3", launch_cooldown=10.0)
+        with mock.patch.object(td.wake, "is_configured", return_value=True), \
+             mock.patch.object(td.wake, "trigger", return_value=(200, {"ok": True, "woke": True})) as trig:
+            self.assertTrue(disp.dispatch_once())
+            trig.assert_called_once()
+            self.assertTrue(trig.call_args.kwargs["force"])
+            self.assertIn(tid, trig.call_args.kwargs["message"])
+            # Cooldown prevents duplicate launch before worker claims
+            self.assertFalse(disp.dispatch_once())
+
     def test_summary_redacts_bearer_tokens(self):
         self.assertIn("[redacted]", td._sanitize_summary("failed Bearer abcdefghijklmnopqrstuvwxyz0123456789"))
 
