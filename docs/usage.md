@@ -124,6 +124,7 @@ curl -sS -X POST "$BROKER/v1/tasks" \
 - `id`：可选，自定义任务 ID（如 `zircon-m00`），不传则自动生成。
 - `depends_on`：可选，前置任务 ID 列表（如 `["zircon-m00"]`）。前置任务全部为 `done` 后才会被认领；若前置 `failed` 或 `blocked`，后续任务自动暂停等待人工介入。
 - `require_verdict`：可选布尔值（默认 `false`）。设为 `true` 时，worker 会在 prompt 末尾附加机器校验的回执要求，`pi` 必须写入 `verdict.json`（`verdict: "passed" | "blocked" | "failed"`、`summary`、`artifacts`）；仅 `passed` 且退出码为 0 才算 `done`，`blocked` 会立即停机且不盲目重试。
+- `progress_file` / `progress_item`：可选。指定 broker 本机 `TASK_DISPATCHER_PROGRESS_ROOT`（默认 `~/development`）下的进度 JSON 文件及对应条目 ID；每当任务进入 `running`、`done` 或 `blocked` 时，broker 会按同一 `progress_item` 下所有子任务的完成比例自动原子更新 `progress`（0–100）与 `status`，无需由 agent 手改。
 - 返回 `201`：`{"id": "t2026...", "wake": "scheduled"}`。
 
 ### 3.1.1 批量提交顺序/依赖计划（`POST /v1/plans`）

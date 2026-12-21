@@ -45,6 +45,7 @@ CALLBACK_GRACE_SECONDS = int(os.environ.get("TASK_DISPATCHER_CALLBACK_GRACE_SECO
 PROMPT_MAX_CHARS = 8000
 PROMPT_TOOLS_KNOWN = {"read", "bash", "edit", "write"}
 PROMPT_TOOLS_ALLOWED = {t for t in os.environ.get("TASK_DISPATCHER_PROMPT_TOOLS", "read").split(",") if t in PROMPT_TOOLS_KNOWN}
+PROGRESS_ROOT = pathlib.Path(os.environ.get("TASK_DISPATCHER_PROGRESS_ROOT", pathlib.Path.home() / "development")).resolve()
 WORKER_ONLINE_SECONDS = 90
 
 COMMANDS = {}
@@ -85,6 +86,8 @@ MIGRATIONS = (
     ("require_verdict", "INTEGER NOT NULL DEFAULT 0"),
     ("verdict", "TEXT"),
     ("artifacts", "TEXT"),
+    ("progress_file", "TEXT"),
+    ("progress_item", "TEXT"),
     ("created_at", "TEXT"),
 )
 
@@ -265,6 +268,8 @@ def claim(db, worker, grace_seconds=CALLBACK_GRACE_SECONDS):
             (aid, stamp, stamp, "claimed by " + worker, r["id"]),
         )
         db.execute("COMMIT")
+        if r["progress_file"] and r["progress_item"]:
+            _safe_sync_progress(db, r["progress_file"], r["progress_item"])
         return {
             "id": r["id"], "attempt_id": aid, "kind": r["kind"], "project": r["project"], "source_sha": r["source_sha"],
             "origin": r["origin"], "task_type": r["task_type"], "prompt": r["prompt"], "tools": r["tools"],
@@ -335,6 +340,8 @@ def finish(db, data):
         if updated.rowcount != 1:
             raise StaleAttempt("stale attempt")
         db.execute("COMMIT")
+        if r["progress_file"] and r["progress_item"]:
+            _safe_sync_progress(db, r["progress_file"], r["progress_item"])
         return True
     except Exception:
         db.execute("ROLLBACK")
@@ -360,6 +367,77 @@ def retry_failed(db, batch_id):
 
 def _clean_line(text, limit):
     return " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", str(text)).split())[:limit]
+
+
+def _validate_progress_file(raw) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError("invalid progress_file")
+    p = pathlib.Path(raw).expanduser().resolve()
+    if p.suffix != ".json" or not p.is_relative_to(PROGRESS_ROOT):
+        raise ValueError("progress_file must be a .json file under PROGRESS_ROOT")
+    return str(p)
+
+
+def sync_progress_file(db, progress_file: str, progress_item: str) -> bool:
+    """Deterministically recompute and atomically update one item in a project-progress.json file."""
+    path = pathlib.Path(progress_file)
+    if not path.is_file():
+        return False
+    rows = db.execute(
+        "SELECT status,verdict FROM jobs WHERE progress_file=? AND progress_item=?",
+        (progress_file, progress_item),
+    ).fetchall()
+    if not rows:
+        return False
+    total = len(rows)
+    done_cnt = sum(1 for r in rows if r["status"] == "done")
+    has_blocked = any(r["status"] == "failed" and r["verdict"] == "blocked" for r in rows)
+    has_failed = any(r["status"] in ("failed", "stalled") and r["verdict"] != "blocked" for r in rows)
+    has_running = any(r["status"] == "running" for r in rows)
+    progress = int(round(100 * done_cnt / total))
+    if done_cnt == total:
+        new_status, progress = "done", 100
+    elif has_blocked:
+        new_status = "blocked"
+    elif has_failed:
+        new_status = "blocked"
+    elif has_running or done_cnt > 0:
+        new_status = "in_progress"
+    else:
+        new_status = "planned"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    changed = False
+    for proj in data.get("projects", []):
+        for phase in proj.get("phases", []):
+            for item in phase.get("items", []):
+                if item.get("id") == progress_item:
+                    item["progress"] = progress
+                    item["status"] = new_status
+                    changed = True
+    if not changed:
+        return False
+    data["updatedAt"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    fd, tmp_name = tempfile.mkstemp(prefix=".progress-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp_name, path)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+    return True
+
+
+def _safe_sync_progress(db, progress_file: str, progress_item: str):
+    try:
+        sync_progress_file(db, progress_file, progress_item)
+    except Exception:
+        pass
 
 
 def submit(db, spec):
@@ -393,6 +471,11 @@ def submit(db, spec):
         if raw_deps:
             depends_on = json.dumps(list(dict.fromkeys(raw_deps)))
     require_verdict = bool(spec.get("require_verdict", False))
+    progress_file = _validate_progress_file(spec.get("progress_file"))
+    progress_item = spec.get("progress_item")
+    if progress_item is not None:
+        if not isinstance(progress_item, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,96}", progress_item):
+            raise ValueError("invalid progress_item")
     prompt = tools = workdir = None
     if task_type == "command":
         project = spec.get("command")
@@ -424,9 +507,9 @@ def submit(db, spec):
     for task_id in candidates:
         try:
             db.execute(
-                "INSERT INTO jobs(id,kind,project,source_sha,status,updated_at,lease_seconds,max_attempts,origin,task_type,title,prompt,tools,workdir,depends_on,require_verdict,created_at)"
-                " VALUES(?,?,?,?,'pending',?,?,?,'api',?,?,?,?,?,?,?,?)",
-                (task_id, task_type, project, SOURCE_SHA, stamp, lease, attempts, task_type, title, prompt, tools, workdir, depends_on, int(require_verdict), stamp),
+                "INSERT INTO jobs(id,kind,project,source_sha,status,updated_at,lease_seconds,max_attempts,origin,task_type,title,prompt,tools,workdir,depends_on,require_verdict,progress_file,progress_item,created_at)"
+                " VALUES(?,?,?,?,'pending',?,?,?,'api',?,?,?,?,?,?,?,?,?,?)",
+                (task_id, task_type, project, SOURCE_SHA, stamp, lease, attempts, task_type, title, prompt, tools, workdir, depends_on, int(require_verdict), progress_file, progress_item, stamp),
             )
             return task_id
         except sqlite3.IntegrityError:
@@ -443,7 +526,7 @@ def submit_plan(db, plan):
     sequential = bool(plan.get("sequential", True))
     defaults = {
         k: plan[k]
-        for k in ("type", "workdir", "tools", "lease_seconds", "max_attempts", "require_verdict")
+        for k in ("type", "workdir", "tools", "lease_seconds", "max_attempts", "require_verdict", "progress_file")
         if k in plan
     }
     defaults.setdefault("type", "prompt")
@@ -499,6 +582,8 @@ def task_view(row, detail=False):
         out["require_verdict"] = True
     if row["artifacts"]:
         out["artifacts"] = json.loads(row["artifacts"])
+    if row["progress_item"]:
+        out["progress_item"] = row["progress_item"]
     if row["task_type"] == "command":
         out["command"] = row["project"]
     else:

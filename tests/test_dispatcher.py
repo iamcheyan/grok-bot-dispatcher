@@ -408,6 +408,43 @@ class DispatcherTests(unittest.TestCase):
             self.assertFalse(disp.dispatch_once())
             srun.assert_not_called()
 
+    def test_progress_file_auto_updates_across_subtasks(self):
+        self.db.execute("UPDATE jobs SET status='done' WHERE origin='manifest'")
+        pfile = self.base / "project-progress.json"
+        pfile.write_text(json.dumps({
+            "version": 1,
+            "updatedAt": "2026-01-01T00:00:00+00:00",
+            "projects": [{"id": "p", "phases": [{"id": "w1", "items": [
+                {"id": "zircon-m01", "title": "M01", "progress": 0, "status": "planned"},
+            ]}]}],
+        }))
+        with mock.patch.object(td, "PROGRESS_ROOT", self.base.resolve()):
+            with self.assertRaises(ValueError):
+                td.submit(self.db, {"type": "prompt", "prompt": "x", "progress_file": "/etc/passwd.json"})
+            plan = {
+                "version": 1,
+                "sequential": True,
+                "require_verdict": True,
+                "progress_file": str(pfile),
+                "tasks": [
+                    {"id": "zircon-m01-01", "progress_item": "zircon-m01", "prompt": "part 1"},
+                    {"id": "zircon-m01-02", "progress_item": "zircon-m01", "prompt": "part 2"},
+                ],
+            }
+            td.submit_plan(self.db, plan)
+            j1 = td.claim(self.db, "w1")
+            item = lambda: json.loads(pfile.read_text())["projects"][0]["phases"][0]["items"][0]
+            self.assertEqual((item()["status"], item()["progress"]), ("in_progress", 0))
+            td.finish(self.db, {"id": j1["id"], "attempt_id": j1["attempt_id"], "exit_code": 0, "pi_exit_code": 0, "verdict": "passed", "summary": "ok"})
+            self.assertEqual((item()["status"], item()["progress"]), ("in_progress", 50))
+            j2 = td.claim(self.db, "w1")
+            td.finish(self.db, {"id": j2["id"], "attempt_id": j2["attempt_id"], "exit_code": 2, "pi_exit_code": 0, "verdict": "blocked", "summary": "blocked"})
+            self.assertEqual((item()["status"], item()["progress"]), ("blocked", 50))
+            td.retry_failed(self.db, j2["id"])
+            j2b = td.claim(self.db, "w1")
+            td.finish(self.db, {"id": j2b["id"], "attempt_id": j2b["attempt_id"], "exit_code": 0, "pi_exit_code": 0, "verdict": "passed", "summary": "done"})
+            self.assertEqual((item()["status"], item()["progress"]), ("done", 100))
+
     def test_summary_redacts_bearer_tokens(self):
         self.assertIn("[redacted]", td._sanitize_summary("failed Bearer abcdefghijklmnopqrstuvwxyz0123456789"))
 
