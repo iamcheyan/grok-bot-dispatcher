@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "source_sha": "aee415ae3379",
+  "commands": {
+    "single-player-check": ["${TASK_DISPATCHER_DOTNET}", "run", "--project", "Tests/SinglePlayerDevChecks/SinglePlayerDevChecks.csproj", "-c", "Release"],
+    "ground-loot-check": ["${TASK_DISPATCHER_DOTNET}", "run", "--project", "Tests/GroundLootChecks/GroundLootChecks.csproj", "-c", "Release"],
+    "handheld-check": ["${TASK_DISPATCHER_DOTNET}", "run", "--project", "Tests/HandheldActionsChecks/HandheldActionsChecks.csproj", "-c", "Release"],
+    "client-release-build": ["${TASK_DISPATCHER_DOTNET}", "build", "Client/Client.csproj", "-c", "Release", "-p:EnableWindowsTargeting=true"]
+  },
+  "tasks": [
+    {"id": "zircon-single-player", "kind": "test", "command": "single-player-check", "lease_seconds": 900, "max_attempts": 2},
+    {"id": "zircon-ground-loot", "kind": "test", "command": "ground-loot-check", "lease_seconds": 900, "max_attempts": 2},
+    {"id": "zircon-handheld", "kind": "test", "command": "handheld-check", "lease_seconds": 900, "max_attempts": 2},
+    {"id": "zircon-client-build", "kind": "build", "command": "client-release-build", "lease_seconds": 1200, "max_attempts": 2}
+  ]
+}

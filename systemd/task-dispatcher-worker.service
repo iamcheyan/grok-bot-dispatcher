@@ -1,0 +1,19 @@
+[Unit]
+Description=Task Dispatcher Pi worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/task-dispatcher/worker.env
+ExecStart=/usr/bin/python3 /opt/task-dispatcher/src/task_dispatcher.py --manifest ${TASK_DISPATCHER_MANIFEST} --db ${TASK_DISPATCHER_DB} worker
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/task-dispatcher /srv/project
+
+[Install]
+WantedBy=multi-user.target

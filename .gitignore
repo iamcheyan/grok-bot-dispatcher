@@ -1,0 +1,16 @@
+# Private runtime configuration and state
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-*
+*.db
+*.log
+*.token
+*.key
+*.pem
+outbox/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
