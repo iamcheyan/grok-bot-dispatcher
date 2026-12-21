@@ -81,6 +81,10 @@ MIGRATIONS = (
     ("prompt", "TEXT"),
     ("tools", "TEXT"),
     ("workdir", "TEXT"),
+    ("depends_on", "TEXT"),
+    ("require_verdict", "INTEGER NOT NULL DEFAULT 0"),
+    ("verdict", "TEXT"),
+    ("artifacts", "TEXT"),
     ("created_at", "TEXT"),
 )
 
@@ -217,6 +221,32 @@ def expire(db, grace_seconds=CALLBACK_GRACE_SECONDS):
         raise
 
 
+def _deps_satisfied(db, raw_deps) -> bool:
+    if not raw_deps:
+        return True
+    try:
+        deps = json.loads(raw_deps)
+    except (ValueError, TypeError):
+        return False
+    if not deps:
+        return True
+    placeholders = ",".join("?" for _ in deps)
+    rows = db.execute(f"SELECT id,status FROM jobs WHERE id IN ({placeholders})", deps).fetchall()
+    done_ids = {r["id"] for r in rows if r["status"] == "done"}
+    return all(dep in done_ids for dep in deps)
+
+
+def _select_ready_pending(db, stamp):
+    rows = db.execute(
+        "SELECT * FROM jobs WHERE status='pending' AND (claim_after IS NULL OR claim_after<=?) ORDER BY id",
+        (stamp,),
+    ).fetchall()
+    for r in rows:
+        if _deps_satisfied(db, r["depends_on"]):
+            return r
+    return None
+
+
 def claim(db, worker, grace_seconds=CALLBACK_GRACE_SECONDS):
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", worker):
         raise ValueError("bad worker")
@@ -225,10 +255,7 @@ def claim(db, worker, grace_seconds=CALLBACK_GRACE_SECONDS):
         _recover_expired_in_transaction(db, grace_seconds)
         stamp = now()
         db.execute("INSERT OR REPLACE INTO workers(id,last_seen) VALUES(?,?)", (worker, stamp))
-        r = db.execute(
-            "SELECT * FROM jobs WHERE status='pending' AND (claim_after IS NULL OR claim_after<=?) ORDER BY id LIMIT 1",
-            (stamp,),
-        ).fetchone()
+        r = _select_ready_pending(db, stamp)
         if r is None:
             db.execute("COMMIT")
             return None
@@ -241,7 +268,7 @@ def claim(db, worker, grace_seconds=CALLBACK_GRACE_SECONDS):
         return {
             "id": r["id"], "attempt_id": aid, "kind": r["kind"], "project": r["project"], "source_sha": r["source_sha"],
             "origin": r["origin"], "task_type": r["task_type"], "prompt": r["prompt"], "tools": r["tools"],
-            "workdir": r["workdir"], "title": r["title"],
+            "workdir": r["workdir"], "require_verdict": bool(r["require_verdict"]), "title": r["title"],
         }
     except Exception:
         db.execute("ROLLBACK")
@@ -252,9 +279,20 @@ def _result_hash(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+_RESULT_REQUIRED = {"id", "attempt_id", "exit_code", "pi_exit_code", "summary"}
+_RESULT_ALLOWED = _RESULT_REQUIRED | {"verdict", "artifacts"}
+
+
 def finish(db, data):
-    if not isinstance(data, dict) or set(data) != {"id", "attempt_id", "exit_code", "pi_exit_code", "summary"}:
+    if not isinstance(data, dict) or not _RESULT_REQUIRED.issubset(data) or not set(data).issubset(_RESULT_ALLOWED):
         raise ValueError("bad schema")
+    verdict = data.get("verdict")
+    if verdict is not None and verdict not in ("passed", "blocked", "failed"):
+        raise ValueError("bad verdict")
+    artifacts = data.get("artifacts")
+    if artifacts is not None:
+        if not isinstance(artifacts, list) or len(artifacts) > 32 or any(not isinstance(x, str) or len(x) > 512 for x in artifacts):
+            raise ValueError("bad artifacts")
     if (
         not isinstance(data["id"], str)
         or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,96}", data["id"])
@@ -277,16 +315,22 @@ def finish(db, data):
             return same
         if r["status"] not in ("running", "pending", "stalled") or r["attempt_id"] != data["attempt_id"]:
             raise StaleAttempt("stale attempt")
-        ok = data["exit_code"] == 0 and data["pi_exit_code"] == 0
+        ok = data["exit_code"] == 0 and data["pi_exit_code"] == 0 and (verdict in (None, "passed"))
+        if ok and r["require_verdict"] and verdict != "passed":
+            ok = False
+            verdict = verdict or "failed"
         if ok:
             state, claim_after = "done", None
+        elif verdict == "blocked":
+            state, claim_after = "failed", None
         elif r["attempts"] < r["max_attempts"]:
             state, claim_after = "pending", now()
         else:
             state, claim_after = "failed", None
+        artifacts_json = json.dumps(artifacts, ensure_ascii=False) if artifacts is not None else None
         updated = db.execute(
-            "UPDATE jobs SET status=?,claim_after=?,updated_at=?,exit_code=?,pi_exit_code=?,summary=?,result_hash=? WHERE id=? AND attempt_id=? AND status IN ('running','pending','stalled')",
-            (state, claim_after, now(), data["exit_code"], data["pi_exit_code"], data["summary"], h, data["id"], data["attempt_id"]),
+            "UPDATE jobs SET status=?,claim_after=?,updated_at=?,exit_code=?,pi_exit_code=?,summary=?,verdict=?,artifacts=?,result_hash=? WHERE id=? AND attempt_id=? AND status IN ('running','pending','stalled')",
+            (state, claim_after, now(), data["exit_code"], data["pi_exit_code"], data["summary"], verdict, artifacts_json, h, data["id"], data["attempt_id"]),
         )
         if updated.rowcount != 1:
             raise StaleAttempt("stale attempt")
@@ -331,6 +375,24 @@ def submit(db, spec):
     attempts = spec.get("max_attempts", 1)
     if type(lease) is not int or type(attempts) is not int or not 30 <= lease <= 86400 or not 1 <= attempts <= 10:
         raise ValueError("lease/attempt limit out of range")
+    custom_id = spec.get("id")
+    if custom_id is not None:
+        if not isinstance(custom_id, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,96}", custom_id):
+            raise ValueError("invalid task id")
+    raw_deps = spec.get("depends_on")
+    depends_on = None
+    if raw_deps is not None:
+        if (
+            not isinstance(raw_deps, list)
+            or len(raw_deps) > 16
+            or any(not isinstance(d, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,96}", d) for d in raw_deps)
+        ):
+            raise ValueError("invalid depends_on")
+        if custom_id and custom_id in raw_deps:
+            raise ValueError("task cannot depend on itself")
+        if raw_deps:
+            depends_on = json.dumps(list(dict.fromkeys(raw_deps)))
+    require_verdict = bool(spec.get("require_verdict", False))
     prompt = tools = workdir = None
     if task_type == "command":
         project = spec.get("command")
@@ -356,18 +418,54 @@ def submit(db, spec):
     if not title:
         raise ValueError("empty title")
     stamp = now()
-    for _ in range(5):
-        task_id = "t" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + secrets.token_hex(3)
+    candidates = [custom_id] if custom_id else [
+        "t" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + secrets.token_hex(3) for _ in range(5)
+    ]
+    for task_id in candidates:
         try:
             db.execute(
-                "INSERT INTO jobs(id,kind,project,source_sha,status,updated_at,lease_seconds,max_attempts,origin,task_type,title,prompt,tools,workdir,created_at)"
-                " VALUES(?,?,?,?,'pending',?,?,?,'api',?,?,?,?,?,?)",
-                (task_id, task_type, project, SOURCE_SHA, stamp, lease, attempts, task_type, title, prompt, tools, workdir, stamp),
+                "INSERT INTO jobs(id,kind,project,source_sha,status,updated_at,lease_seconds,max_attempts,origin,task_type,title,prompt,tools,workdir,depends_on,require_verdict,created_at)"
+                " VALUES(?,?,?,?,'pending',?,?,?,'api',?,?,?,?,?,?,?,?)",
+                (task_id, task_type, project, SOURCE_SHA, stamp, lease, attempts, task_type, title, prompt, tools, workdir, depends_on, int(require_verdict), stamp),
             )
             return task_id
         except sqlite3.IntegrityError:
+            if custom_id:
+                raise ValueError("duplicate task id: " + custom_id)
             continue
     raise ValueError("could not allocate task id")
+
+
+def submit_plan(db, plan):
+    """Submit a sequential or DAG plan of tasks. Existing done/pending/running IDs are skipped."""
+    if not isinstance(plan, dict) or plan.get("version") != 1 or not isinstance(plan.get("tasks"), list) or not plan["tasks"]:
+        raise ValueError("plan must have version=1 and a non-empty tasks list")
+    sequential = bool(plan.get("sequential", True))
+    defaults = {
+        k: plan[k]
+        for k in ("type", "workdir", "tools", "lease_seconds", "max_attempts", "require_verdict")
+        if k in plan
+    }
+    defaults.setdefault("type", "prompt")
+    submitted, skipped = [], []
+    prev_id = None
+    for raw in plan["tasks"]:
+        if not isinstance(raw, dict):
+            raise ValueError("plan task must be an object")
+        spec = {**defaults, **raw}
+        if sequential and "depends_on" not in raw and prev_id:
+            spec["depends_on"] = [prev_id]
+        tid = spec.get("id")
+        if tid:
+            existing = db.execute("SELECT status FROM jobs WHERE id=?", (tid,)).fetchone()
+            if existing is not None:
+                skipped.append({"id": tid, "status": existing["status"]})
+                prev_id = tid
+                continue
+        new_id = submit(db, spec)
+        submitted.append(new_id)
+        prev_id = new_id
+    return {"submitted": submitted, "skipped": skipped}
 
 
 def cancel(db, task_id):
@@ -389,12 +487,18 @@ def cancel(db, task_id):
         raise
 
 
-_PUBLIC = ("id", "kind", "task_type", "origin", "title", "status", "attempts", "exit_code", "pi_exit_code", "summary",
+_PUBLIC = ("id", "kind", "task_type", "origin", "title", "status", "verdict", "attempts", "exit_code", "pi_exit_code", "summary",
            "created_at", "started_at", "updated_at", "lease_seconds", "max_attempts")
 
 
 def task_view(row, detail=False):
     out = {k: row[k] for k in _PUBLIC}
+    if row["depends_on"]:
+        out["depends_on"] = json.loads(row["depends_on"])
+    if row["require_verdict"]:
+        out["require_verdict"] = True
+    if row["artifacts"]:
+        out["artifacts"] = json.loads(row["artifacts"])
     if row["task_type"] == "command":
         out["command"] = row["project"]
     else:
@@ -486,8 +590,44 @@ def _resolve_prompt_dir(root: pathlib.Path, workdir: str | None) -> pathlib.Path
     return target
 
 
+def _parse_verdict_file(path: pathlib.Path, pi_rc: int, pi_output: str):
+    if not path.is_file():
+        return {
+            "exit_code": 1,
+            "pi_exit_code": pi_rc,
+            "verdict": "failed",
+            "summary": _sanitize_summary("missing verdict.json; " + (pi_output or "no output")),
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+        verdict = data.get("verdict")
+        if verdict not in ("passed", "blocked", "failed"):
+            raise ValueError("bad verdict")
+        artifacts = data.get("artifacts")
+        if artifacts is not None:
+            if not isinstance(artifacts, list):
+                artifacts = None
+            else:
+                artifacts = [str(x)[:512] for x in artifacts[:32]]
+        summary = _sanitize_summary(str(data.get("summary") or pi_output or verdict))
+    except (OSError, ValueError, TypeError) as error:
+        return {
+            "exit_code": 1,
+            "pi_exit_code": pi_rc,
+            "verdict": "failed",
+            "summary": _sanitize_summary(f"invalid verdict.json ({type(error).__name__}); " + (pi_output or "")),
+        }
+    exit_code = 0 if (verdict == "passed" and pi_rc == 0) else (2 if verdict == "blocked" else 1)
+    out = {"exit_code": exit_code, "pi_exit_code": pi_rc, "verdict": verdict, "summary": summary}
+    if artifacts is not None:
+        out["artifacts"] = artifacts
+    return out
+
+
 def _run_prompt(job, timeout, worktree):
-    """Run a free-form prompt task. Evidence is Pi's own exit code; tools are capped by the worker."""
+    """Run a free-form prompt task. When require_verdict is set, Pi must write verdict.json."""
     if job.get("origin") != "api":
         raise ValueError("prompt tasks come only from the API")
     tools = [t for t in (job.get("tools") or "read").split(",") if t]
@@ -497,19 +637,34 @@ def _run_prompt(job, timeout, worktree):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("empty prompt")
     cwd = _resolve_prompt_dir(pathlib.Path(worktree), job.get("workdir"))
-    process = subprocess.Popen(
-        [str(PI), "--provider", PI_PROVIDER, "--model", PI_MODEL, "--thinking", PI_THINKING, "--print", "--no-session",
-         "--no-mcp", "--no-extensions", "--tools", ",".join(tools), f"Task {job['id']}. {prompt}"],
-        cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
-    )
-    try:
-        output, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(process)
-        process.communicate()
-        raise
-    return {"exit_code": process.returncode, "pi_exit_code": process.returncode,
-            "summary": _sanitize_summary(output or "Pi returned no output")}
+    require_verdict = bool(job.get("require_verdict"))
+    with tempfile.TemporaryDirectory(prefix="task-dispatcher-verdict-") as tmp:
+        verdict_path = pathlib.Path(tmp) / "verdict.json"
+        full_prompt = f"Task {job['id']}. {prompt}"
+        if require_verdict:
+            full_prompt += (
+                f"\n\nMANDATORY RECEIPT: Before finishing, write a valid JSON file to {verdict_path} with keys "
+                '{"verdict": "passed" | "blocked" | "failed", "summary": "<one short paragraph>", '
+                '"artifacts": ["<report path or commit SHA>"]}. '
+                'Use "passed" ONLY if every acceptance criterion is verified with evidence; '
+                'use "blocked" if a prerequisite or environment blocker prevents completion; '
+                'use "failed" if checks fail. Only "passed" marks the task done.'
+            )
+        process = subprocess.Popen(
+            [str(PI), "--provider", PI_PROVIDER, "--model", PI_MODEL, "--thinking", PI_THINKING, "--print", "--no-session",
+             "--no-mcp", "--no-extensions", "--tools", ",".join(tools), full_prompt],
+            cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(process)
+            process.communicate()
+            raise
+        if require_verdict:
+            return _parse_verdict_file(verdict_path, process.returncode, output)
+        return {"exit_code": process.returncode, "pi_exit_code": process.returncode,
+                "summary": _sanitize_summary(output or "Pi returned no output")}
 
 
 def run_pi(job, timeout, worktree):
@@ -679,15 +834,16 @@ def worker(a):
 
 
 def next_pending_task(db):
-    stamp = now()
-    r = db.execute(
-        "SELECT id,task_type,title FROM jobs WHERE status='pending' AND (claim_after IS NULL OR claim_after<=?) ORDER BY id LIMIT 1",
-        (stamp,),
-    ).fetchone()
-    return dict(r) if r else None
+    r = _select_ready_pending(db, now())
+    return {"id": r["id"], "task_type": r["task_type"], "title": r["title"]} if r else None
 
 
-def build_remote_worker_cmd(broker_url, source_sha, remote_dir, remote_worktree, *, worker_id="grok-bot", pi_timeout=900):
+def has_running_task(db) -> bool:
+    return db.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone() is not None
+
+
+def build_remote_worker_cmd(broker_url, source_sha, remote_dir, remote_worktree, *, worker_id="grok-bot", pi_timeout=None, detached=True):
+    pi_timeout = int(pi_timeout or os.environ.get("TASK_DISPATCHER_TASK_TIMEOUT_SECONDS", "3600"))
     pi_bin = os.environ.get("TASK_DISPATCHER_REMOTE_PI_BIN", "$HOME/.local/bin/pi")
     provider = os.environ.get("TASK_DISPATCHER_PI_PROVIDER", "magpie")
     model = os.environ.get("TASK_DISPATCHER_PI_MODEL", "group/default")
@@ -714,11 +870,14 @@ def build_remote_worker_cmd(broker_url, source_sha, remote_dir, remote_worktree,
         "--pi-timeout", str(pi_timeout),
         "--once",
     ]
-    return f"cd {remote_dir} && {env_part} {shlex.join(args)}"
+    cmd = f"{env_part} {shlex.join(args)}"
+    if detached:
+        return f"cd {remote_dir} && nohup env {cmd} >> worker.log 2>&1 </dev/null &"
+    return f"cd {remote_dir} && {cmd}"
 
 
 class SshDispatcher:
-    """pve-side scheduler: wake sleeping peer on demand, wait online, and run remote worker --once over Tailscale SSH."""
+    """pve-side scheduler: wake sleeping peer on demand, wait online, and launch detached remote worker --once over Tailscale SSH."""
 
     def __init__(
         self,
@@ -731,7 +890,8 @@ class SshDispatcher:
         callback_grace=CALLBACK_GRACE_SECONDS,
         wait_timeout=90,
         poll_interval=5,
-        ssh_timeout=960,
+        ssh_timeout=30,
+        launch_cooldown=15.0,
     ):
         self.dbpath = dbpath
         self.peer = peer
@@ -742,6 +902,8 @@ class SshDispatcher:
         self.wait_timeout = wait_timeout
         self.poll_interval = poll_interval
         self.ssh_timeout = ssh_timeout
+        self.launch_cooldown = launch_cooldown
+        self._last_launch_mono = 0.0
         self._event = threading.Event()
         self._stop = threading.Event()
         self._thread = None
@@ -780,9 +942,13 @@ class SshDispatcher:
         return False
 
     def dispatch_once(self) -> bool:
+        if self._last_launch_mono and (time.monotonic() - self._last_launch_mono) < self.launch_cooldown:
+            return False
         db = db_open(self.dbpath)
         try:
             expire(db, self.callback_grace)
+            if has_running_task(db):
+                return False
             task = next_pending_task(db)
         finally:
             db.close()
@@ -798,17 +964,19 @@ class SshDispatcher:
                 text=True,
                 timeout=self.ssh_timeout,
             )
-            return proc.returncode == 0
+            if proc.returncode == 0:
+                self._last_launch_mono = time.monotonic()
+                return True
+            return False
         except (subprocess.TimeoutExpired, OSError):
             return False
 
     def _loop(self):
         while not self._stop.is_set():
-            self._event.wait(timeout=30.0)
+            self._event.wait(timeout=15.0)
             self._event.clear()
-            while not self._stop.is_set():
-                if not self.dispatch_once():
-                    break
+            if not self._stop.is_set():
+                self.dispatch_once()
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -906,23 +1074,32 @@ class H(http.server.BaseHTTPRequestHandler):
             try:
                 db = self._db()
                 try:
-                    accepted = finish(db, self._body(8192))
+                    accepted = finish(db, self._body(16384))
                 finally:
                     db.close()
+                if accepted and self.dispatcher is not None:
+                    self.dispatcher._last_launch_mono = 0.0
+                    self.dispatcher.notify()
                 self.reply(202 if accepted else 409, {"accepted": accepted})
             except StaleAttempt:
                 self.reply(409, {"accepted": False, "stale": True})
             except Exception:
                 self.send_error(400)
             return
-        if path == "/v1/tasks" or (path.startswith("/v1/tasks/") and path.endswith(("/cancel", "/retry"))):
+        if path in ("/v1/tasks", "/v1/plans") or (path.startswith("/v1/tasks/") and path.endswith(("/cancel", "/retry"))):
             if not self.auth_submit():
                 self.send_error(401)
                 return
             try:
                 db = self._db()
                 try:
-                    if path == "/v1/tasks":
+                    if path == "/v1/plans":
+                        res = submit_plan(db, self._body(262144))
+                        if res["submitted"] and self.dispatcher is not None:
+                            self.dispatcher.notify()
+                            res["wake"] = "scheduled"
+                        self.reply(201, res)
+                    elif path == "/v1/tasks":
                         tid = submit(db, self._body())
                         task = get_task(db, tid)
                         if self.dispatcher is not None:
@@ -1014,6 +1191,9 @@ def main():
     submit_parser = q.add_parser("submit")
     submit_parser.add_argument("spec", help="task spec as JSON")
     submit_parser.add_argument("--no-wake", action="store_true")
+    plan_parser = q.add_parser("submit-plan")
+    plan_parser.add_argument("plan_file", help="JSON plan file with sequential/DAG tasks")
+    plan_parser.add_argument("--no-wake", action="store_true")
     tasks_parser = q.add_parser("tasks")
     tasks_parser.add_argument("--status")
     wake_parser = q.add_parser("wake")
@@ -1078,6 +1258,13 @@ def main():
                 else "disabled"
             )
             print("submitted", tid, "wake=" + wake_state)
+        elif a.action == "submit-plan":
+            res = submit_plan(db, json.loads(pathlib.Path(a.plan_file).read_text(encoding="utf-8")))
+            if res["submitted"] and not a.no_wake:
+                first = get_task(db, res["submitted"][0])
+                if first:
+                    res["wake"] = wake.maybe_wake_for_task(any_worker_online(db), first["id"], first["task_type"], first["title"], async_send=False)
+            print(json.dumps(res, ensure_ascii=False))
         elif a.action == "tasks":
             for row in list_tasks(db, a.status):
                 print(json.dumps(row, ensure_ascii=False))

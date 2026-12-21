@@ -331,6 +331,83 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual((code, body["wake"]), (201, "scheduled"))
         fake_disp.notify.assert_called_once()
 
+    def test_depends_on_blocks_downstream_until_upstream_done(self):
+        self.db.execute("UPDATE jobs SET status='done' WHERE origin='manifest'")
+        t0 = td.submit(self.db, {"id": "m00", "type": "prompt", "prompt": "step 0", "require_verdict": True, "max_attempts": 2})
+        t1 = td.submit(self.db, {"id": "m01", "type": "prompt", "prompt": "step 1", "depends_on": ["m00"]})
+        job0 = td.claim(self.db, "w1")
+        self.assertEqual((job0["id"], job0["require_verdict"]), (t0, True))
+        # While m00 is running, m01 must NOT be claimable
+        self.assertIsNone(td.claim(self.db, "w1"))
+        # If m00 reports verdict=blocked, it stops (terminal failed, no blind retry) and m01 stays blocked
+        td.finish(self.db, {"id": t0, "attempt_id": job0["attempt_id"], "exit_code": 2, "pi_exit_code": 0, "verdict": "blocked", "summary": "env down", "artifacts": ["reports/m00/README.md"]})
+        v0 = td.get_task(self.db, t0)
+        self.assertEqual((v0["status"], v0["verdict"], v0["artifacts"]), ("failed", "blocked", ["reports/m00/README.md"]))
+        self.assertIsNone(td.claim(self.db, "w1"))
+        # Once operator retries m00 and it passes, m01 becomes claimable
+        td.retry_failed(self.db, t0)
+        job0b = td.claim(self.db, "w1")
+        self.assertEqual(job0b["id"], t0)
+        td.finish(self.db, {"id": t0, "attempt_id": job0b["attempt_id"], "exit_code": 0, "pi_exit_code": 0, "verdict": "passed", "summary": "ok"})
+        self.assertEqual(td.get_task(self.db, t0)["status"], "done")
+        job1 = td.claim(self.db, "w1")
+        self.assertEqual(job1["id"], t1)
+
+    def test_require_verdict_rejects_missing_or_non_passed_receipt(self):
+        # Fake pi exits 0 without writing verdict.json -> must NOT pass
+        fake_no_file = self.base / "fake-pi-noverdict"
+        fake_no_file.write_text("#!/bin/sh\necho 'looks good'\nexit 0\n")
+        fake_no_file.chmod(0o700)
+        job = {"id": "v1", "origin": "api", "task_type": "prompt", "prompt": "verify", "tools": "read", "require_verdict": True}
+        with mock.patch.object(td, "PI", fake_no_file):
+            res = td.run_pi(job, 10, self.base)
+            self.assertEqual((res["exit_code"], res["verdict"]), (1, "failed"))
+            self.assertIn("missing verdict.json", res["summary"])
+        # Fake pi writes verdict.json with verdict=passed -> passes with artifacts
+        fake_ok = self.base / "fake-pi-verdict"
+        fake_ok.write_text(
+            "#!/bin/sh\n"
+            "p=$(printf '%s' \"$*\" | sed -n 's/.*JSON file to \\([^ ]*verdict.json\\).*/\\1/p')\n"
+            "printf '{\"verdict\":\"passed\",\"summary\":\"verified\",\"artifacts\":[\"reports/m00/README.md\"]}' > \"$p\"\n"
+            "exit 0\n"
+        )
+        fake_ok.chmod(0o700)
+        with mock.patch.object(td, "PI", fake_ok):
+            res2 = td.run_pi(job, 10, self.base)
+            self.assertEqual((res2["exit_code"], res2["verdict"], res2["artifacts"]), (0, "passed", ["reports/m00/README.md"]))
+
+    def test_submit_plan_chains_sequentially_and_is_idempotent(self):
+        self.db.execute("UPDATE jobs SET status='done' WHERE origin='manifest'")
+        plan = {
+            "version": 1,
+            "workdir": "mir2ei-test-reports",
+            "tools": ["read", "bash"],
+            "lease_seconds": 3600,
+            "require_verdict": True,
+            "tasks": [
+                {"id": "p0", "title": "M00", "prompt": "do m00"},
+                {"id": "p1", "title": "M01", "prompt": "do m01"},
+            ],
+        }
+        r1 = td.submit_plan(self.db, plan)
+        self.assertEqual(r1, {"submitted": ["p0", "p1"], "skipped": []})
+        self.assertEqual(td.get_task(self.db, "p1")["depends_on"], ["p0"])
+        self.assertTrue(td.get_task(self.db, "p0")["require_verdict"])
+        # Re-submitting the same plan skips existing IDs
+        r2 = td.submit_plan(self.db, plan)
+        self.assertEqual(r2["submitted"], [])
+        self.assertEqual([s["id"] for s in r2["skipped"]], ["p0", "p1"])
+
+    def test_ssh_dispatcher_skips_when_job_already_running(self):
+        self.db.execute("UPDATE jobs SET status='done' WHERE origin='manifest'")
+        td.submit(self.db, {"id": "r0", "type": "prompt", "prompt": "hi"})
+        td.submit(self.db, {"id": "r1", "type": "prompt", "prompt": "hi2"})
+        td.claim(self.db, "w1")  # r0 is now running
+        disp = td.SshDispatcher(self.base / "state/state.sqlite3", "100.64.0.42", "box@grok-bot", "echo ok")
+        with mock.patch.object(td.subprocess, "run") as srun:
+            self.assertFalse(disp.dispatch_once())
+            srun.assert_not_called()
+
     def test_summary_redacts_bearer_tokens(self):
         self.assertIn("[redacted]", td._sanitize_summary("failed Bearer abcdefghijklmnopqrstuvwxyz0123456789"))
 

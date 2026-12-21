@@ -121,7 +121,39 @@ curl -sS -X POST "$BROKER/v1/tasks" \
 
 - `tools`：可选，默认 `["read"]`；允许值 `read` / `bash` / `edit` / `write`，实际执行时受远端 `TASK_DISPATCHER_PROMPT_TOOLS` 上限约束。
 - `workdir`：可选，相对于 `TASK_DISPATCHER_REMOTE_WORKTREE`（如 `/workspace`）的安全相对路径，禁止绝对路径与 `..`。
+- `id`：可选，自定义任务 ID（如 `zircon-m00`），不传则自动生成。
+- `depends_on`：可选，前置任务 ID 列表（如 `["zircon-m00"]`）。前置任务全部为 `done` 后才会被认领；若前置 `failed` 或 `blocked`，后续任务自动暂停等待人工介入。
+- `require_verdict`：可选布尔值（默认 `false`）。设为 `true` 时，worker 会在 prompt 末尾附加机器校验的回执要求，`pi` 必须写入 `verdict.json`（`verdict: "passed" | "blocked" | "failed"`、`summary`、`artifacts`）；仅 `passed` 且退出码为 0 才算 `done`，`blocked` 会立即停机且不盲目重试。
 - 返回 `201`：`{"id": "t2026...", "wake": "scheduled"}`。
+
+### 3.1.1 批量提交顺序/依赖计划（`POST /v1/plans`）
+
+适合 M00–M16 这种多阶段验收流水线（`sequential: true` 时自动把相邻任务串成 `depends_on`；重复提交会自动跳过已存在的 ID）：
+
+```sh
+curl -sS -X POST "$BROKER/v1/plans" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "version": 1,
+    "sequential": true,
+    "workdir": "mir2ei-test-reports",
+    "tools": ["read", "bash", "edit", "write"],
+    "lease_seconds": 3600,
+    "require_verdict": true,
+    "tasks": [
+      {"id": "zircon-m00", "title": "M00 基线", "prompt": "..."},
+      {"id": "zircon-m01", "title": "M01 验收", "prompt": "..."}
+    ]
+  }'
+```
+
+也支持命令行导入文件：
+
+```sh
+python3 src/task_dispatcher.py --manifest ~/.local/state/task-dispatcher/tasks.json --db ~/.local/state/task-dispatcher/state.sqlite3 \
+  submit-plan /path/to/plan.json
+```
 
 ### 3.2 提交白名单 `command` 任务
 
