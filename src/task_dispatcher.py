@@ -17,10 +17,17 @@ import signal
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+
+_SRC_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+import wake  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 STATE_DIR = pathlib.Path(os.environ.get("TASK_DISPATCHER_STATE_DIR", pathlib.Path.home() / ".local/state/task-dispatcher"))
@@ -35,8 +42,14 @@ PI_THINKING = os.environ.get("TASK_DISPATCHER_PI_THINKING", "off")
 WORKTREE = pathlib.Path(os.environ.get("TASK_DISPATCHER_WORKTREE", "."))
 CALLBACK_GRACE_SECONDS = int(os.environ.get("TASK_DISPATCHER_CALLBACK_GRACE_SECONDS", "300"))
 
+PROMPT_MAX_CHARS = 8000
+PROMPT_TOOLS_KNOWN = {"read", "bash", "edit", "write"}
+PROMPT_TOOLS_ALLOWED = {t for t in os.environ.get("TASK_DISPATCHER_PROMPT_TOOLS", "read").split(",") if t in PROMPT_TOOLS_KNOWN}
+WORKER_ONLINE_SECONDS = 90
+
 COMMANDS = {}
 BATCHES = {}
+SOURCE_SHA = None
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs(
  id TEXT PRIMARY KEY,
@@ -56,7 +69,20 @@ CREATE TABLE IF NOT EXISTS jobs(
  result_hash TEXT,
  claim_after TEXT
 );
+CREATE TABLE IF NOT EXISTS workers(
+ id TEXT PRIMARY KEY,
+ last_seen TEXT NOT NULL
+);
 """
+MIGRATIONS = (
+    ("origin", "TEXT NOT NULL DEFAULT 'manifest'"),
+    ("task_type", "TEXT NOT NULL DEFAULT 'command'"),
+    ("title", "TEXT NOT NULL DEFAULT ''"),
+    ("prompt", "TEXT"),
+    ("tools", "TEXT"),
+    ("workdir", "TEXT"),
+    ("created_at", "TEXT"),
+)
 
 
 class StaleAttempt(ValueError):
@@ -99,13 +125,16 @@ def db_open(path):
     columns = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
     if "claim_after" not in columns:
         db.execute("ALTER TABLE jobs ADD COLUMN claim_after TEXT")
+    for name, ddl in MIGRATIONS:
+        if name not in columns:
+            db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
     db.execute("CREATE INDEX IF NOT EXISTS jobs_order ON jobs(status,claim_after,id)")
     os.chmod(p, 0o600)
     return db
 
 
 def load_manifest(path=MANIFEST_PATH):
-    global COMMANDS, BATCHES
+    global COMMANDS, BATCHES, SOURCE_SHA
     data = json.loads(pathlib.Path(path).read_text())
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError("bad task manifest")
@@ -114,7 +143,7 @@ def load_manifest(path=MANIFEST_PATH):
         raise ValueError("bad source SHA")
     commands = data.get("commands")
     tasks = data.get("tasks")
-    if not isinstance(commands, dict) or not isinstance(tasks, list) or not tasks:
+    if not isinstance(commands, dict) or not isinstance(tasks, list):
         raise ValueError("manifest needs commands and tasks")
     checked = {}
     for name, argv in commands.items():
@@ -139,12 +168,14 @@ def load_manifest(path=MANIFEST_PATH):
             raise ValueError("lease/attempt limit out of range")
         task_map[task_id] = (kind, command_id)
         out.append((task_id, kind, command_id, source_sha, lease, attempts))
-    COMMANDS, BATCHES = checked, task_map
+    COMMANDS, BATCHES, SOURCE_SHA = checked, task_map, source_sha
     return out
 
 
 def enqueue(db, manifest_path=MANIFEST_PATH):
     rows = load_manifest(manifest_path)
+    if not rows:
+        return 0
     existing = db.execute("SELECT DISTINCT source_sha FROM jobs").fetchall()
     if existing and any(r["source_sha"] != rows[0][3] for r in existing):
         raise ValueError("database belongs to another source SHA; use a new run database")
@@ -193,6 +224,7 @@ def claim(db, worker, grace_seconds=CALLBACK_GRACE_SECONDS):
     try:
         _recover_expired_in_transaction(db, grace_seconds)
         stamp = now()
+        db.execute("INSERT OR REPLACE INTO workers(id,last_seen) VALUES(?,?)", (worker, stamp))
         r = db.execute(
             "SELECT * FROM jobs WHERE status='pending' AND (claim_after IS NULL OR claim_after<=?) ORDER BY id LIMIT 1",
             (stamp,),
@@ -206,7 +238,11 @@ def claim(db, worker, grace_seconds=CALLBACK_GRACE_SECONDS):
             (aid, stamp, stamp, "claimed by " + worker, r["id"]),
         )
         db.execute("COMMIT")
-        return {"id": r["id"], "attempt_id": aid, "kind": r["kind"], "project": r["project"], "source_sha": r["source_sha"]}
+        return {
+            "id": r["id"], "attempt_id": aid, "kind": r["kind"], "project": r["project"], "source_sha": r["source_sha"],
+            "origin": r["origin"], "task_type": r["task_type"], "prompt": r["prompt"], "tools": r["tools"],
+            "workdir": r["workdir"], "title": r["title"],
+        }
     except Exception:
         db.execute("ROLLBACK")
         raise
@@ -220,7 +256,8 @@ def finish(db, data):
     if not isinstance(data, dict) or set(data) != {"id", "attempt_id", "exit_code", "pi_exit_code", "summary"}:
         raise ValueError("bad schema")
     if (
-        data["id"] not in BATCHES
+        not isinstance(data["id"], str)
+        or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,96}", data["id"])
         or not re.fullmatch(r"[a-f0-9]{32}", str(data["attempt_id"]))
         or type(data["exit_code"]) is not int
         or type(data["pi_exit_code"]) is not int
@@ -261,8 +298,6 @@ def finish(db, data):
 
 
 def retry_failed(db, batch_id):
-    if batch_id not in BATCHES:
-        raise ValueError("unknown batch")
     db.execute("BEGIN IMMEDIATE")
     try:
         r = db.execute("SELECT status,attempts FROM jobs WHERE id=?", (batch_id,)).fetchone()
@@ -279,10 +314,137 @@ def retry_failed(db, batch_id):
         raise
 
 
+def _clean_line(text, limit):
+    return " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", str(text)).split())[:limit]
+
+
+def submit(db, spec):
+    """Create an API task. Command tasks reference a manifest command by name only."""
+    if SOURCE_SHA is None:
+        raise ValueError("manifest not loaded")
+    if not isinstance(spec, dict):
+        raise ValueError("task spec must be an object")
+    task_type = spec.get("type", "command")
+    if task_type not in ("command", "prompt"):
+        raise ValueError("type must be command or prompt")
+    lease = spec.get("lease_seconds", 900)
+    attempts = spec.get("max_attempts", 1)
+    if type(lease) is not int or type(attempts) is not int or not 30 <= lease <= 86400 or not 1 <= attempts <= 10:
+        raise ValueError("lease/attempt limit out of range")
+    prompt = tools = workdir = None
+    if task_type == "command":
+        project = spec.get("command")
+        if not isinstance(project, str) or project not in COMMANDS:
+            raise ValueError("unknown command")
+        default_title = project
+    else:
+        prompt = spec.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > PROMPT_MAX_CHARS or "\x00" in prompt:
+            raise ValueError("prompt must be 1-%d characters" % PROMPT_MAX_CHARS)
+        requested = spec.get("tools", ["read"])
+        if not isinstance(requested, list) or not requested or any(t not in PROMPT_TOOLS_KNOWN for t in requested):
+            raise ValueError("tools must be a non-empty list of: " + ", ".join(sorted(PROMPT_TOOLS_KNOWN)))
+        tools = ",".join(sorted(set(requested)))
+        raw_wd = spec.get("workdir")
+        if raw_wd is not None:
+            if not isinstance(raw_wd, str) or not re.fullmatch(r"[a-zA-Z0-9_./-]{1,128}", raw_wd) or raw_wd.startswith("/") or ".." in pathlib.PurePosixPath(raw_wd).parts:
+                raise ValueError("workdir must be a safe relative path")
+            workdir = raw_wd
+        project = "prompt"
+        default_title = prompt
+    title = _clean_line(spec.get("title") or default_title, 120)
+    if not title:
+        raise ValueError("empty title")
+    stamp = now()
+    for _ in range(5):
+        task_id = "t" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + secrets.token_hex(3)
+        try:
+            db.execute(
+                "INSERT INTO jobs(id,kind,project,source_sha,status,updated_at,lease_seconds,max_attempts,origin,task_type,title,prompt,tools,workdir,created_at)"
+                " VALUES(?,?,?,?,'pending',?,?,?,'api',?,?,?,?,?,?)",
+                (task_id, task_type, project, SOURCE_SHA, stamp, lease, attempts, task_type, title, prompt, tools, workdir, stamp),
+            )
+            return task_id
+        except sqlite3.IntegrityError:
+            continue
+    raise ValueError("could not allocate task id")
+
+
+def cancel(db, task_id):
+    """Cancel a task that has not been claimed. Running work is not interrupted."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        r = db.execute("SELECT status FROM jobs WHERE id=?", (task_id,)).fetchone()
+        if r is None:
+            raise ValueError("unknown task")
+        if r["status"] != "pending":
+            raise ValueError("only pending tasks can be cancelled")
+        db.execute(
+            "UPDATE jobs SET status='failed',max_attempts=attempts,claim_after=NULL,updated_at=?,summary='cancelled' WHERE id=?",
+            (now(), task_id),
+        )
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+_PUBLIC = ("id", "kind", "task_type", "origin", "title", "status", "attempts", "exit_code", "pi_exit_code", "summary",
+           "created_at", "started_at", "updated_at", "lease_seconds", "max_attempts")
+
+
+def task_view(row, detail=False):
+    out = {k: row[k] for k in _PUBLIC}
+    if row["task_type"] == "command":
+        out["command"] = row["project"]
+    else:
+        out["tools"] = row["tools"]
+        if row["workdir"]:
+            out["workdir"] = row["workdir"]
+        if detail:
+            out["prompt"] = row["prompt"]
+    return out
+
+
+def list_tasks(db, status=None, limit=50):
+    limit = max(1, min(int(limit), 200))
+    if status:
+        rows = db.execute("SELECT * FROM jobs WHERE status=? ORDER BY COALESCE(created_at,updated_at) DESC,id DESC LIMIT ?", (status, limit)).fetchall()
+    else:
+        rows = db.execute("SELECT * FROM jobs ORDER BY COALESCE(created_at,updated_at) DESC,id DESC LIMIT ?", (limit,)).fetchall()
+    return [task_view(r) for r in rows]
+
+
+def get_task(db, task_id):
+    r = db.execute("SELECT * FROM jobs WHERE id=?", (task_id,)).fetchone()
+    return task_view(r, detail=True) if r else None
+
+
+def worker_status(db):
+    out = []
+    for r in db.execute("SELECT id,last_seen FROM workers ORDER BY id"):
+        age = time.time() - dt.datetime.fromisoformat(r["last_seen"]).timestamp()
+        out.append({"id": r["id"], "last_seen": r["last_seen"], "online": age <= WORKER_ONLINE_SECONDS})
+    pending = db.execute("SELECT COUNT(*) FROM jobs WHERE status='pending'").fetchone()[0]
+    running = db.execute("SELECT COUNT(*) FROM jobs WHERE status='running'").fetchone()[0]
+    return {"workers": out, "pending": pending, "running": running}
+
+
+def any_worker_online(db) -> bool:
+    return any(w["online"] for w in worker_status(db)["workers"])
+
+
 def command_for(job):
+    if job.get("origin") == "api":
+        if job.get("task_type") != "command" or job["project"] not in COMMANDS:
+            raise ValueError("task is not an allowlisted command")
+        return _expand(COMMANDS[job["project"]])
     if job["id"] not in BATCHES or BATCHES[job["id"]] != (job["kind"], job["project"]):
         raise ValueError("task is not in the trusted manifest")
-    template = COMMANDS[job["project"]]
+    return _expand(COMMANDS[job["project"]])
+
+
+def _expand(template):
     command = [os.path.expandvars(part) for part in template]
     if any(re.search(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", part) for part in command):
         raise ValueError("command references an unset environment variable")
@@ -314,7 +476,45 @@ def _kill_process_group(process):
         pass
 
 
+def _resolve_prompt_dir(root: pathlib.Path, workdir: str | None) -> pathlib.Path:
+    base = root.resolve()
+    if not workdir:
+        return base
+    target = (base / workdir).resolve()
+    if not target.is_relative_to(base) or not target.is_dir():
+        raise ValueError("invalid prompt workdir")
+    return target
+
+
+def _run_prompt(job, timeout, worktree):
+    """Run a free-form prompt task. Evidence is Pi's own exit code; tools are capped by the worker."""
+    if job.get("origin") != "api":
+        raise ValueError("prompt tasks come only from the API")
+    tools = [t for t in (job.get("tools") or "read").split(",") if t]
+    if not tools or any(t not in PROMPT_TOOLS_ALLOWED for t in tools):
+        raise ValueError("prompt tools not permitted on this worker")
+    prompt = job.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("empty prompt")
+    cwd = _resolve_prompt_dir(pathlib.Path(worktree), job.get("workdir"))
+    process = subprocess.Popen(
+        [str(PI), "--provider", PI_PROVIDER, "--model", PI_MODEL, "--thinking", PI_THINKING, "--print", "--no-session",
+         "--no-mcp", "--no-extensions", "--tools", ",".join(tools), f"Task {job['id']}. {prompt}"],
+        cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+    )
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(process)
+        process.communicate()
+        raise
+    return {"exit_code": process.returncode, "pi_exit_code": process.returncode,
+            "summary": _sanitize_summary(output or "Pi returned no output")}
+
+
 def run_pi(job, timeout, worktree):
+    if job.get("task_type") == "prompt":
+        return _run_prompt(job, timeout, worktree)
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, check=True).stdout.strip()
     expected = job["source_sha"]
     if not (head == expected or head.startswith(expected)):
@@ -352,6 +552,7 @@ def run_pi(job, timeout, worktree):
                 prompt,
             ],
             cwd=worktree,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -477,9 +678,143 @@ def worker(a):
             return 0 if drain_outbox(outbox, base, token) else 75
 
 
+def next_pending_task(db):
+    stamp = now()
+    r = db.execute(
+        "SELECT id,task_type,title FROM jobs WHERE status='pending' AND (claim_after IS NULL OR claim_after<=?) ORDER BY id LIMIT 1",
+        (stamp,),
+    ).fetchone()
+    return dict(r) if r else None
+
+
+def build_remote_worker_cmd(broker_url, source_sha, remote_dir, remote_worktree, *, worker_id="grok-bot", pi_timeout=900):
+    pi_bin = os.environ.get("TASK_DISPATCHER_REMOTE_PI_BIN", "$HOME/.local/bin/pi")
+    provider = os.environ.get("TASK_DISPATCHER_PI_PROVIDER", "magpie")
+    model = os.environ.get("TASK_DISPATCHER_PI_MODEL", "group/default")
+    thinking = os.environ.get("TASK_DISPATCHER_PI_THINKING", "off")
+    prompt_tools = os.environ.get("TASK_DISPATCHER_PROMPT_TOOLS", "read")
+    env_part = (
+        f"TASK_DISPATCHER_PI_BIN={pi_bin} "
+        f"TASK_DISPATCHER_PI_PROVIDER={shlex.quote(provider)} "
+        f"TASK_DISPATCHER_PI_MODEL={shlex.quote(model)} "
+        f"TASK_DISPATCHER_PI_THINKING={shlex.quote(thinking)} "
+        f"TASK_DISPATCHER_PROMPT_TOOLS={shlex.quote(prompt_tools)}"
+    )
+    args = [
+        "python3", "app/src/task_dispatcher.py",
+        "--manifest", "tasks.json",
+        "--db", "/tmp/task-dispatcher-worker-unused.sqlite3",
+        "worker",
+        "--url", broker_url,
+        "--token-file", "worker.token",
+        "--outbox-dir", "outbox",
+        "--worker", worker_id,
+        "--source-sha", source_sha,
+        "--worktree", remote_worktree,
+        "--pi-timeout", str(pi_timeout),
+        "--once",
+    ]
+    return f"cd {remote_dir} && {env_part} {shlex.join(args)}"
+
+
+class SshDispatcher:
+    """pve-side scheduler: wake sleeping peer on demand, wait online, and run remote worker --once over Tailscale SSH."""
+
+    def __init__(
+        self,
+        dbpath,
+        peer,
+        ssh_target,
+        remote_cmd,
+        *,
+        wake_enabled=True,
+        callback_grace=CALLBACK_GRACE_SECONDS,
+        wait_timeout=90,
+        poll_interval=5,
+        ssh_timeout=960,
+    ):
+        self.dbpath = dbpath
+        self.peer = peer
+        self.ssh_target = ssh_target
+        self.remote_cmd = remote_cmd
+        self.wake_enabled = wake_enabled
+        self.callback_grace = callback_grace
+        self.wait_timeout = wait_timeout
+        self.poll_interval = poll_interval
+        self.ssh_timeout = ssh_timeout
+        self._event = threading.Event()
+        self._stop = threading.Event()
+        self._thread = None
+
+    def notify(self):
+        self._event.set()
+
+    def start(self):
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._loop, name="ssh-dispatcher", daemon=True)
+        self._thread.start()
+        self.notify()
+
+    def stop(self):
+        self._stop.set()
+        self._event.set()
+
+    def _ensure_online(self, task) -> bool:
+        probe = wake.probe_peer(self.peer)
+        if probe.get("awake") is True:
+            return True
+        if not self.wake_enabled or not wake.is_configured():
+            return False
+        msg = wake.format_task_message(task["id"], task["task_type"], task["title"])
+        code, res = wake.trigger(reason="task", message=msg, peer=self.peer)
+        if code == 200 and res.get("already_online"):
+            return True
+        if code not in (200, 429):
+            return False
+        deadline = time.monotonic() + self.wait_timeout
+        while time.monotonic() < deadline and not self._stop.is_set():
+            time.sleep(self.poll_interval)
+            if wake.probe_peer(self.peer).get("awake") is True:
+                return True
+        return False
+
+    def dispatch_once(self) -> bool:
+        db = db_open(self.dbpath)
+        try:
+            expire(db, self.callback_grace)
+            task = next_pending_task(db)
+        finally:
+            db.close()
+        if not task:
+            return False
+        if not self._ensure_online(task):
+            return False
+        try:
+            proc = subprocess.run(
+                ["tailscale", "ssh", self.ssh_target, self.remote_cmd],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=self.ssh_timeout,
+            )
+            return proc.returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self._event.wait(timeout=30.0)
+            self._event.clear()
+            while not self._stop.is_set():
+                if not self.dispatch_once():
+                    break
+
+
 class H(http.server.BaseHTTPRequestHandler):
     dbpath = token = peer = None
     callback_grace = CALLBACK_GRACE_SECONDS
+    dispatcher = None
 
     def log_message(self, *args):
         pass
@@ -500,44 +835,128 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    submit_token = None
+    submit_peers = ()
+    wake_enabled = True
+
+    def auth_submit(self):
+        return bool(self.submit_token) and secrets.compare_digest(
+            self.headers.get("Authorization", ""), "Bearer " + self.submit_token
+        ) and self.client_address[0] in self.submit_peers
+
+    def _db(self):
+        return db_open(self.dbpath)
+
+    def _body(self, limit=16384):
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 1 <= length <= limit:
+            raise ValueError("bad length")
+        return json.loads(self.rfile.read(length))
+
     def do_GET(self):
-        if self.path != "/v1/claim":
-            self.send_error(404)
-            return
-        if not self.auth():
-            self.send_error(401)
-            return
-        try:
-            db = db_open(self.dbpath)
+        path, _, query = self.path.partition("?")
+        if path == "/v1/claim":
+            if not self.auth():
+                self.send_error(401)
+                return
             try:
-                job = claim(db, self.headers.get("X-Worker", "grok-bot"), self.callback_grace)
-            finally:
-                db.close()
-            self.reply(200, {"job": job})
-        except Exception:
-            self.send_error(400)
+                db = self._db()
+                try:
+                    job = claim(db, self.headers.get("X-Worker", "grok-bot"), self.callback_grace)
+                finally:
+                    db.close()
+                self.reply(200, {"job": job})
+            except Exception:
+                self.send_error(400)
+            return
+        if path in ("/v1/tasks", "/v1/worker") or path.startswith("/v1/tasks/"):
+            if not self.auth_submit():
+                self.send_error(401)
+                return
+            try:
+                params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+                db = self._db()
+                try:
+                    if path == "/v1/worker":
+                        self.reply(200, worker_status(db))
+                    elif path == "/v1/tasks":
+                        status = params.get("status") or None
+                        if status not in (None, "pending", "running", "done", "failed", "stalled"):
+                            raise ValueError("bad status")
+                        self.reply(200, {"tasks": list_tasks(db, status, params.get("limit", 50))})
+                    else:
+                        task = get_task(db, path[len("/v1/tasks/"):])
+                        if task is None:
+                            self.send_error(404)
+                        else:
+                            self.reply(200, {"task": task})
+                finally:
+                    db.close()
+            except Exception:
+                self.send_error(400)
+            return
+        self.send_error(404)
 
     def do_POST(self):
-        if self.path != "/v1/result":
-            self.send_error(404)
-            return
-        if not self.auth():
-            self.send_error(401)
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= length <= 8192:
-                raise ValueError()
-            db = db_open(self.dbpath)
+        path = self.path.split("?", 1)[0]
+        if path == "/v1/result":
+            if not self.auth():
+                self.send_error(401)
+                return
             try:
-                accepted = finish(db, json.loads(self.rfile.read(length)))
-            finally:
-                db.close()
-            self.reply(202 if accepted else 409, {"accepted": accepted})
-        except StaleAttempt:
-            self.reply(409, {"accepted": False, "stale": True})
-        except Exception:
-            self.send_error(400)
+                db = self._db()
+                try:
+                    accepted = finish(db, self._body(8192))
+                finally:
+                    db.close()
+                self.reply(202 if accepted else 409, {"accepted": accepted})
+            except StaleAttempt:
+                self.reply(409, {"accepted": False, "stale": True})
+            except Exception:
+                self.send_error(400)
+            return
+        if path == "/v1/tasks" or (path.startswith("/v1/tasks/") and path.endswith(("/cancel", "/retry"))):
+            if not self.auth_submit():
+                self.send_error(401)
+                return
+            try:
+                db = self._db()
+                try:
+                    if path == "/v1/tasks":
+                        tid = submit(db, self._body())
+                        task = get_task(db, tid)
+                        if self.dispatcher is not None:
+                            self.dispatcher.notify()
+                            wake_state = "scheduled"
+                        elif self.wake_enabled:
+                            online = any_worker_online(db)
+                            wake_state = wake.maybe_wake_for_task(online, tid, task["task_type"], task["title"], peer=self.peer)
+                        else:
+                            wake_state = "disabled"
+                        self.reply(201, {"id": tid, "wake": wake_state})
+                    else:
+                        task_id, action = path[len("/v1/tasks/"):].rsplit("/", 1)
+                        if action == "cancel":
+                            cancel(db, task_id)
+                            self.reply(200, {"ok": True})
+                        else:
+                            retry_failed(db, task_id)
+                            task = get_task(db, task_id)
+                            if self.dispatcher is not None:
+                                self.dispatcher.notify()
+                                wake_state = "scheduled"
+                            elif self.wake_enabled and task:
+                                online = any_worker_online(db)
+                                wake_state = wake.maybe_wake_for_task(online, task_id, task["task_type"], task["title"], peer=self.peer)
+                            else:
+                                wake_state = "disabled"
+                            self.reply(200, {"ok": True, "wake": wake_state})
+                finally:
+                    db.close()
+            except Exception as error:
+                self.reply(400, {"error": str(error)[:200] if isinstance(error, ValueError) else "bad request"})
+            return
+        self.send_error(404)
 
 
 def serve(a):
@@ -550,12 +969,38 @@ def serve(a):
     H.token = read_token(a.token_file)
     H.peer = a.peer
     H.callback_grace = a.callback_grace
+    H.wake_enabled = not a.no_wake
+    if a.submit_token_file:
+        H.submit_token = read_token(a.submit_token_file)
+        if H.submit_token == H.token:
+            raise SystemExit("submit token must differ from the worker token")
+        peers = list(a.submit_peer or []) or [a.listen]
+        for peer in peers:
+            ipaddress.ip_address(peer)
+        H.submit_peers = tuple(peers)
     db = db_open(a.db)
     try:
         expire(db, a.callback_grace)
         enqueue(db, a.manifest)
     finally:
         db.close()
+    H.dispatcher = None
+    if a.dispatch_ssh:
+        remote_cmd = a.dispatch_remote_cmd or build_remote_worker_cmd(
+            f"http://{a.listen}:{a.port}",
+            SOURCE_SHA,
+            a.remote_dir,
+            a.remote_worktree,
+        )
+        H.dispatcher = SshDispatcher(
+            a.db,
+            a.peer,
+            a.dispatch_ssh,
+            remote_cmd,
+            wake_enabled=H.wake_enabled,
+            callback_grace=a.callback_grace,
+        )
+        H.dispatcher.start()
     http.server.ThreadingHTTPServer((a.listen, a.port), H).serve_forever()
 
 
@@ -566,6 +1011,15 @@ def main():
     q = p.add_subparsers(dest="action", required=True)
     q.add_parser("enqueue")
     q.add_parser("status")
+    submit_parser = q.add_parser("submit")
+    submit_parser.add_argument("spec", help="task spec as JSON")
+    submit_parser.add_argument("--no-wake", action="store_true")
+    tasks_parser = q.add_parser("tasks")
+    tasks_parser.add_argument("--status")
+    wake_parser = q.add_parser("wake")
+    wake_parser.add_argument("--message", help="short task intro to echo on wake")
+    wake_parser.add_argument("--peer", default=os.environ.get("TASK_DISPATCHER_WAKE_PEER") or os.environ.get("TASK_DISPATCHER_WORKER_PEER"))
+    wake_parser.add_argument("--force", action="store_true", help="skip Tailscale ping probe")
     token = q.add_parser("init-token")
     token.add_argument("--token-file", required=True)
     retry = q.add_parser("retry")
@@ -575,6 +1029,13 @@ def main():
     serve_parser.add_argument("--port", type=int, default=int(os.environ.get("TASK_DISPATCHER_PORT", "18948")))
     serve_parser.add_argument("--token-file", default=os.environ.get("TASK_DISPATCHER_TOKEN_FILE"), required=not bool(os.environ.get("TASK_DISPATCHER_TOKEN_FILE")))
     serve_parser.add_argument("--peer", default=os.environ.get("TASK_DISPATCHER_WORKER_PEER"), required=not bool(os.environ.get("TASK_DISPATCHER_WORKER_PEER")))
+    serve_parser.add_argument("--submit-token-file", default=os.environ.get("TASK_DISPATCHER_SUBMIT_TOKEN_FILE"))
+    serve_parser.add_argument("--submit-peer", action="append", help="allowed submit client IP (repeatable; default: the listen address)")
+    serve_parser.add_argument("--dispatch-ssh", default=os.environ.get("TASK_DISPATCHER_DISPATCH_SSH"), help="Tailscale SSH target (e.g. box@grok-bot) for pve-driven on-demand worker dispatch")
+    serve_parser.add_argument("--dispatch-remote-cmd", default=os.environ.get("TASK_DISPATCHER_DISPATCH_REMOTE_CMD"), help="optional override for remote worker --once command")
+    serve_parser.add_argument("--remote-dir", default=os.environ.get("TASK_DISPATCHER_REMOTE_DIR", "~/dispatcher-exp"))
+    serve_parser.add_argument("--remote-worktree", default=os.environ.get("TASK_DISPATCHER_REMOTE_WORKTREE", "/workspace"))
+    serve_parser.add_argument("--no-wake", action="store_true", help="disable on-demand wake on task submit/retry")
     serve_parser.add_argument("--callback-grace", type=int, default=CALLBACK_GRACE_SECONDS)
     worker_parser = q.add_parser("worker")
     worker_parser.add_argument("--url", default=os.environ.get("TASK_DISPATCHER_BROKER_URL"), required=not bool(os.environ.get("TASK_DISPATCHER_BROKER_URL")))
@@ -595,6 +1056,10 @@ def main():
             handle.write(secrets.token_urlsafe(48) + "\n")
         print("token created; value not displayed")
         return 0
+    if a.action == "wake":
+        code, res = wake.trigger(reason="manual", message=a.message, force=a.force, peer=a.peer)
+        print(json.dumps({"http_code": code, **res}, ensure_ascii=False))
+        return 0 if code == 200 else 1
     load_manifest(a.manifest)
     if a.action == "worker":
         return worker(a)
@@ -604,6 +1069,18 @@ def main():
             print("enqueued", enqueue(db, a.manifest))
         elif a.action == "retry":
             print("retry attempt", retry_failed(db, a.batch_id))
+        elif a.action == "submit":
+            tid = submit(db, json.loads(a.spec))
+            task = get_task(db, tid)
+            wake_state = (
+                wake.maybe_wake_for_task(any_worker_online(db), tid, task["task_type"], task["title"], async_send=False)
+                if not a.no_wake
+                else "disabled"
+            )
+            print("submitted", tid, "wake=" + wake_state)
+        elif a.action == "tasks":
+            for row in list_tasks(db, a.status):
+                print(json.dumps(row, ensure_ascii=False))
         elif a.action == "status":
             for row in db.execute("SELECT id,status,attempts,exit_code,summary FROM jobs ORDER BY id"):
                 print(json.dumps(dict(row), ensure_ascii=False))

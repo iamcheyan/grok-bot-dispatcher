@@ -1,19 +1,17 @@
 [Unit]
-Description=Task Dispatcher broker
+Description=Task Dispatcher broker with on-demand wake and SSH dispatch
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/task-dispatcher/broker.env
-ExecStart=/usr/bin/python3 /opt/task-dispatcher/src/task_dispatcher.py --manifest ${TASK_DISPATCHER_MANIFEST} --db ${TASK_DISPATCHER_DB} serve
+WorkingDirectory=%h/development/task-dispatcher
+EnvironmentFile=%h/.local/state/task-dispatcher/broker.env
+EnvironmentFile=-%h/development/task-dispatcher/.env
+ExecStart=/usr/bin/python3 %h/development/task-dispatcher/src/task_dispatcher.py --manifest ${TASK_DISPATCHER_MANIFEST} --db ${TASK_DISPATCHER_DB} serve
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/var/lib/task-dispatcher
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

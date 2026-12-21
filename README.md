@@ -71,6 +71,51 @@ Templates are in [`systemd/`](systemd/). Copy them to a user or system unit dire
 - Worker results are written to a mode-`0600` outbox file before network delivery. A transient callback failure leaves that file for retry.
 - Summaries are length-capped and basic secret patterns are redacted. Do not place secrets or private raw logs in task output.
 
+## svc-dashboard and grok-bot wake (working notes)
+
+Findings from reading the sibling `svc-dashboard` repository and testing the wake path. All hostnames, IPs, URLs, secrets and local paths are intentionally omitted.
+
+### svc-dashboard
+
+- A mobile-first ops dashboard reached over Tailscale. Pure Python standard library: thin `dashboard.py` entry, backend package `svcdash/`, static frontend in `static/`. Deployed as a root systemd service. UI languages: zh/en/ja.
+- It manages two machines: `pve` and `grok-bot`.
+
+### grok-bot wake flow (`svcdash/grok_wake.py`)
+
+1. Probe `grok-bot` with a Tailscale ping. If online, do nothing.
+2. If asleep, POST a small JSON to a private HTTPS webhook (Standard Webhooks signing when the secret is `whsec_...`). The body only carries `event`, `source`, `reason`, `timestamp`; there is no prompt text.
+3. Poll the probe every 5 s, up to 6 times. When online, refresh machine and Magpie caches.
+4. Guards: HTTPS only, private/internal/`.ts.net` hosts blocked (SSRF), 15 s cooldown between wakes.
+5. A systemd timer (`svc-dashboard-grok-wake.timer`) runs the check every 30 minutes. The code comment still says "hourly"; the unit is authoritative. Keep it off here unless separately requested.
+
+Commands, run from the svc-dashboard checkout:
+
+```sh
+python3 -m svcdash.grok_wake                 # read-only probe, never wakes
+python3 -m svcdash.grok_wake --check-and-wake  # probe, wake if asleep
+```
+
+### Shared environment file
+
+- The three wake variables (`SVC_DASHBOARD_GROK_WAKE_CONFIG`, `SVC_GROK_WAKE_URL`, `SVC_GROK_WAKE_SECRET`) live in this repository's ignored, mode-`0600` `.env`.
+- `svc-dashboard/.env` is a symlink to this file, so both projects share one copy. Both repositories git-ignore `.env`.
+- Neither project parses dotenv itself. Use `set -a; . ./.env; set +a` or systemd `EnvironmentFile=`.
+- The same secret may also exist in svc-dashboard's private wake JSON. Rotate both together.
+
+### Test results (2026-12-21)
+
+- Probe showed grok-bot offline (Tailscale ping timed out).
+- `--check-and-wake` sent the webhook (HTTP 200) and grok-bot came online after about 24 s (about 165 ms ping); caches refreshed. The shared `.env` values work.
+
+### Open points
+
+- The webhook host is a Cursor cloud endpoint, which is unusual for a wake hook; confirm it is intended.
+- The message "local machine online, OK" seen on wake is not defined in either repository. Confirmed by Grok Bot itself: it comes from the instructions saved in the Grok Bot "Webhook trigger" (written on 2026-12-20). For event `svc_dashboard.wake` they say to confirm the machine is online and reply only "OK", without reporting request fields. The agent additionally echoed its "confirm online" step, producing "local machine online, OK". This is the agent over-reporting, not a configured string. To get a bare "OK", ask Grok Bot to reply only "OK"; the fix lives in the trigger instructions, not in this code.
+- This repository's docs say the 30-minute timer should stay off unless requested, while svc-dashboard's latest commit enabled a 30-minute check. Reconcile the two.
+- Dispatcher and wake flow are not yet wired together in code: wake, verify worker online, then let the worker claim.
+
+See the full design in [docs/design-grok-bot-dispatch.md](docs/design-grok-bot-dispatch.md) and service/API usage in [docs/usage.md](docs/usage.md).
+
 ## Origin
 
 The first adapter and reliability tests were extracted from the Zircon Issue #247 pilot. The source project remains separate; no Zircon source checkout or report history is stored in this repository.

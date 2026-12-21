@@ -143,6 +143,194 @@ class DispatcherTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as error: urllib.request.urlopen(req)
             self.assertEqual(error.exception.code, 401)
 
+    # --- API tasks (submit/query) -------------------------------------------------
+
+    def test_submit_command_and_prompt_tasks(self):
+        cid = td.submit(self.db, {"type": "command", "command": "alpha-check", "title": "run\nalpha"})
+        pid = td.submit(self.db, {"type": "prompt", "prompt": "Summarize README.md", "tools": ["read"]})
+        c, p = td.get_task(self.db, cid), td.get_task(self.db, pid)
+        self.assertEqual((c["task_type"], c["command"], c["title"], c["status"]), ("command", "alpha-check", "run alpha", "pending"))
+        self.assertEqual((p["task_type"], p["tools"], p["prompt"]), ("prompt", "read", "Summarize README.md"))
+        listed = {t["id"]: t for t in td.list_tasks(self.db)}
+        self.assertNotIn("prompt", listed[pid])
+        self.assertIn(cid, listed)
+
+    def test_submit_rejects_bad_specs(self):
+        bad = [
+            {"type": "shell", "command": "x"},
+            {"type": "command", "command": "not-in-manifest"},
+            {"type": "command", "command": ["rm", "-rf", "/"]},
+            {"type": "prompt", "prompt": ""},
+            {"type": "prompt", "prompt": "x" * (td.PROMPT_MAX_CHARS + 1)},
+            {"type": "prompt", "prompt": "hi", "tools": ["rm"]},
+            {"type": "prompt", "prompt": "hi", "tools": []},
+            {"type": "prompt", "prompt": "hi", "lease_seconds": 5},
+            "not-an-object",
+        ]
+        for spec in bad:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                td.submit(self.db, spec)
+
+    def test_api_task_claim_result_and_dynamic_ids_accepted(self):
+        self.db.execute("UPDATE jobs SET status='done' WHERE origin='manifest'")
+        tid = td.submit(self.db, {"type": "prompt", "prompt": "say hi", "tools": ["read"]})
+        job = td.claim(self.db, "w1")
+        self.assertEqual((job["id"], job["origin"], job["task_type"], job["prompt"]), (tid, "api", "prompt", "say hi"))
+        self.assertTrue(td.finish(self.db, {"id": tid, "attempt_id": job["attempt_id"], "exit_code": 0, "pi_exit_code": 0, "summary": "hi"}))
+        self.assertEqual(td.get_task(self.db, tid)["status"], "done")
+
+    def test_cancel_only_pending_and_explicit_retry(self):
+        tid = td.submit(self.db, {"type": "command", "command": "alpha-check"})
+        td.cancel(self.db, tid)
+        view = td.get_task(self.db, tid)
+        self.assertEqual((view["status"], view["summary"]), ("failed", "cancelled"))
+        self.assertEqual(td.retry_failed(self.db, tid), 1)
+        self.assertEqual(td.get_task(self.db, tid)["status"], "pending")
+        self.db.execute("UPDATE jobs SET status='running' WHERE id=?", (tid,))
+        with self.assertRaises(ValueError):
+            td.cancel(self.db, tid)
+        with self.assertRaises(ValueError):
+            td.cancel(self.db, "missing")
+
+    def test_worker_status_tracks_claims(self):
+        self.assertEqual(td.worker_status(self.db)["workers"], [])
+        td.claim(self.db, "w1")
+        status = td.worker_status(self.db)
+        self.assertTrue(status["workers"][0]["online"])
+        self.assertEqual(status["running"], 1)
+
+    def test_api_command_must_be_allowlisted_by_name(self):
+        job = {"id": "t1", "origin": "api", "task_type": "command", "project": "alpha-check", "kind": "command"}
+        self.assertEqual(td.command_for(job)[:2], ["python3", "-c"])
+        with self.assertRaises(ValueError):
+            td.command_for({**job, "project": "evil"})
+        with self.assertRaises(ValueError):
+            td.command_for({**job, "task_type": "prompt"})
+
+    def test_prompt_runs_pi_with_closed_stdin_and_capped_tools(self):
+        fake = self.base / "fake-pi"
+        fake.write_text("#!/bin/sh\necho \"args: $*\"\nexit ${FAKE_PI_EXIT:-0}\n")
+        fake.chmod(0o700)
+        job = {"id": "t9", "origin": "api", "task_type": "prompt", "prompt": "do it", "tools": "read"}
+        with mock.patch.object(td, "PI", fake):
+            result = td._run_prompt(job, 10, self.base)
+            self.assertEqual((result["exit_code"], result["pi_exit_code"]), (0, 0))
+            self.assertIn("--tools read", result["summary"])
+            self.assertIn("Task t9. do it", result["summary"])
+            with self.assertRaises(ValueError):
+                td._run_prompt({**job, "tools": "bash"}, 10, self.base)
+            with self.assertRaises(ValueError):
+                td._run_prompt({**job, "origin": "manifest"}, 10, self.base)
+            with mock.patch.dict("os.environ", {"FAKE_PI_EXIT": "3"}):
+                self.assertEqual(td._run_prompt(job, 10, self.base)["exit_code"], 3)
+
+    def serve_http(self):
+        td.H.dbpath = self.base / "http2/state.sqlite3"
+        td.H.token, td.H.peer = "w" * 48, None
+        td.H.submit_token, td.H.submit_peers = "s" * 48, ("127.0.0.1",)
+        self.addCleanup(setattr, td.H, "submit_token", None)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), td.H)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def call(self, base, method, path, token, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(base + path, data=data, method=method, headers={"Authorization": "Bearer " + token})
+        try:
+            with urllib.request.urlopen(req) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, None
+
+    def test_http_submit_query_cancel_flow_and_token_separation(self):
+        base = self.serve_http()
+        td.db_open(td.H.dbpath).close()
+        code, body = self.call(base, "POST", "/v1/tasks", "s" * 48, {"type": "command", "command": "alpha-check"})
+        self.assertEqual(code, 201)
+        tid = body["id"]
+        # worker token cannot submit; submit token cannot claim
+        self.assertEqual(self.call(base, "POST", "/v1/tasks", "w" * 48, {"type": "command", "command": "alpha-check"})[0], 401)
+        self.assertEqual(self.call(base, "GET", "/v1/claim", "s" * 48)[0], 401)
+        code, body = self.call(base, "GET", "/v1/tasks/" + tid, "s" * 48)
+        self.assertEqual((code, body["task"]["status"]), (200, "pending"))
+        code, body = self.call(base, "GET", "/v1/tasks?status=pending", "s" * 48)
+        self.assertEqual((code, [t["id"] for t in body["tasks"]]), (200, [tid]))
+        self.assertEqual(self.call(base, "POST", "/v1/tasks/%s/cancel" % tid, "s" * 48)[0], 200)
+        self.assertEqual(self.call(base, "GET", "/v1/tasks/" + tid, "s" * 48)[1]["task"]["summary"], "cancelled")
+        self.assertEqual(self.call(base, "GET", "/v1/tasks/nope", "s" * 48)[0], 404)
+        code, body = self.call(base, "POST", "/v1/tasks", "s" * 48, {"type": "command", "command": "evil"})
+        self.assertEqual(code, 400)
+        self.assertEqual(self.call(base, "GET", "/v1/worker", "s" * 48)[0], 200)
+
+    def test_http_submit_disabled_without_token_or_from_wrong_peer(self):
+        base = self.serve_http()
+        td.H.submit_peers = ("100.64.0.9",)
+        self.assertEqual(self.call(base, "GET", "/v1/worker", "s" * 48)[0], 401)
+        td.H.submit_token = None
+        self.assertEqual(self.call(base, "GET", "/v1/worker", "")[0], 401)
+
+    def test_http_submit_triggers_on_demand_wake_only_when_worker_offline(self):
+        base = self.serve_http()
+        td.db_open(td.H.dbpath).close()
+        with mock.patch.object(td.wake, "maybe_wake_for_task", return_value="triggered") as wake_mock:
+            code, body = self.call(base, "POST", "/v1/tasks", "s" * 48, {"type": "prompt", "title": "check", "prompt": "hi"})
+            self.assertEqual((code, body["wake"]), (201, "triggered"))
+            wake_mock.assert_called_once()
+            self.assertFalse(wake_mock.call_args.args[0])  # worker_online=False
+        # Once worker claims (becomes online), next submit passes worker_online=True
+        self.assertEqual(self.call(base, "GET", "/v1/claim", "w" * 48)[0], 200)
+        with mock.patch.object(td.wake, "maybe_wake_for_task", return_value="worker_online") as wake_mock:
+            code, body = self.call(base, "POST", "/v1/tasks", "s" * 48, {"type": "command", "command": "alpha-check"})
+            self.assertEqual((code, body["wake"]), (201, "worker_online"))
+            self.assertTrue(wake_mock.call_args.args[0])  # worker_online=True
+
+    def test_prompt_workdir_validation_and_resolution(self):
+        sub = self.base / "projA"
+        sub.mkdir()
+        tid = td.submit(self.db, {"type": "prompt", "prompt": "check", "tools": ["read"], "workdir": "projA"})
+        self.assertEqual(td.get_task(self.db, tid)["workdir"], "projA")
+        for bad_wd in ("/etc", "../outside", "a/../b", "bad space"):
+            with self.assertRaises(ValueError):
+                td.submit(self.db, {"type": "prompt", "prompt": "check", "workdir": bad_wd})
+        fake = self.base / "fake-pi-pwd"
+        fake.write_text("#!/bin/sh\npwd\n")
+        fake.chmod(0o700)
+        job = {"id": tid, "origin": "api", "task_type": "prompt", "prompt": "check", "tools": "read", "workdir": "projA"}
+        with mock.patch.object(td, "PI", fake):
+            res = td.run_pi(job, 10, self.base)  # self.base is not a git repo, should still succeed for prompt
+            self.assertEqual(res["exit_code"], 0)
+            self.assertIn("projA", res["summary"])
+
+    def test_ssh_dispatcher_wakes_waits_and_runs_remote_worker(self):
+        self.db.execute("UPDATE jobs SET status='done' WHERE origin='manifest'")
+        tid = td.submit(self.db, {"type": "prompt", "title": "check-ws", "prompt": "hi", "tools": ["read"]})
+        dbpath = self.base / "state/state.sqlite3"
+        disp = td.SshDispatcher(dbpath, "100.64.0.42", "box@grok-bot", "echo ok", poll_interval=0.01, wait_timeout=1)
+        probes = iter([{"awake": False}, {"awake": True}])
+        with mock.patch.object(td.wake, "is_configured", return_value=True), \
+             mock.patch.object(td.wake, "probe_peer", side_effect=lambda *a, **k: next(probes)), \
+             mock.patch.object(td.wake, "trigger", return_value=(200, {"ok": True, "woke": True})) as trig, \
+             mock.patch.object(td.subprocess, "run", return_value=mock.Mock(returncode=0)) as srun:
+            self.assertTrue(disp.dispatch_once())
+            trig.assert_called_once()
+            self.assertIn(tid, trig.call_args.kwargs["message"])
+            srun.assert_called_once()
+            self.assertEqual(srun.call_args.args[0], ["tailscale", "ssh", "box@grok-bot", "echo ok"])
+
+    def test_http_submit_notifies_ssh_dispatcher(self):
+        base = self.serve_http()
+        td.db_open(td.H.dbpath).close()
+        fake_disp = mock.MagicMock()
+        td.H.dispatcher = fake_disp
+        self.addCleanup(setattr, td.H, "dispatcher", None)
+        code, body = self.call(base, "POST", "/v1/tasks", "s" * 48, {"type": "prompt", "title": "auto", "prompt": "hi"})
+        self.assertEqual((code, body["wake"]), (201, "scheduled"))
+        fake_disp.notify.assert_called_once()
+
     def test_summary_redacts_bearer_tokens(self):
         self.assertIn("[redacted]", td._sanitize_summary("failed Bearer abcdefghijklmnopqrstuvwxyz0123456789"))
 
